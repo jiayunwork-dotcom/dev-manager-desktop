@@ -72,6 +72,10 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run test:renew-script
 
+      - name: Test source-map release pipeline
+        if: runner.os == 'Linux'
+        run: node --test scripts/source-map-release.test.mjs
+
       - name: Test frontend
         if: runner.os == 'Linux'
         run: npm test
@@ -106,6 +110,9 @@ jobs:
 
       - name: Build for Desktop
         run: npm run build -- --features=vendored-openssl
+
+      - name: Verify shipped frontend contains no source maps
+        run: node scripts/source-map-release.js verify dist
 
       - name: Verify AppImage updates
         if: runner.os == 'Linux'

@@ -77,6 +77,13 @@ jobs:
 
     needs: sentry-create-release
 
+    # Non-Windows jobs build a single frontend set and upload it as the
+    # default bundle (no Sentry dist, matching the original upload). The
+    # Windows job overrides this per architecture so the x64 and x86 diagnostic
+    # bundles stay separate under the shared release version.
+    env:
+      SOURCE_MAP_VARIANT: default
+
     steps:
       - uses: actions/checkout@v5
 
@@ -147,11 +154,27 @@ jobs:
       - name: Install NPM Dependencies
         run: npm ci
 
-      - name: Build the app (Windows)
+      - name: Add Windows x86 Rust target
         if: startsWith(matrix.target, 'windows')
+        run: rustup target add i686-pc-windows-msvc
+
+      # Each arch build runs `npm run ng build` through the Tauri
+      # beforeBuildCommand; ng-wrapper splits the clean installer frontend
+      # (dist) from the variant's source-map bundle. Explicit variants keep
+      # the x64 and x86 diagnostics separate even though both share one
+      # Sentry release version and the same artifact file names.
+      - name: Build the app (Windows x64)
+        if: startsWith(matrix.target, 'windows')
+        env:
+          SOURCE_MAP_VARIANT: windows-x64
         run: |
-          rustup target add i686-pc-windows-msvc
           npm run build -- --features=vendored-openssl --target x86_64-pc-windows-msvc ${{ env.TAURI_BUILD_FLAGS }}
+
+      - name: Build the app (Windows x86)
+        if: startsWith(matrix.target, 'windows')
+        env:
+          SOURCE_MAP_VARIANT: windows-x86
+        run: |
           npm run build -- --features=vendored-openssl --target i686-pc-windows-msvc ${{ env.TAURI_BUILD_FLAGS }}
 
       - name: Configure AppImage updates
@@ -223,7 +246,32 @@ jobs:
           ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
 
       - name: Upload Source Maps
-        run: npx --yes @sentry/cli sourcemaps upload -r ${{ needs.sentry-create-release.outputs.release }} dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          release="${{ needs.sentry-create-release.outputs.release }}"
+          # Every `ng build` stages one upload-ready bundle under
+          # release/sourcemaps/<variant> (as-built assets plus maps, with the
+          # package frontend already stripped of maps). The default bundle is
+          # uploaded exactly like the old `sentry-cli ... upload -r <release> dist`
+          # step; the two Windows arch bundles are namespaced with --dist so a
+          # later upload can never overwrite the other architecture's mapping.
+          shopt -s nullglob
+          bundles=(release/sourcemaps/*/bundle.json)
+          if [ "${#bundles[@]}" -eq 0 ]; then
+            echo "::error::No source-map bundles found under release/sourcemaps"
+            exit 1
+          fi
+          for manifest in "${bundles[@]}"; do
+            dir="$(dirname "$manifest")"
+            variant="$(node -p "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')).variant" "$manifest")"
+            echo "Uploading source maps for variant '${variant}' from '${dir}' to release '${release}'"
+            if [ "$variant" = "default" ]; then
+              npx --yes @sentry/cli sourcemaps upload -r "$release" "$dir"
+            else
+              npx --yes @sentry/cli sourcemaps upload -r "$release" --dist "$variant" "$dir"
+            fi
+          done
 
       - name: Glob Build Artifacts
         id: glob
